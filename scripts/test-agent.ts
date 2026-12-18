@@ -1,5 +1,5 @@
-/**
- * Manual test script for the pitch deck agent.
+/** this is the test agebnt file
+ * Manual test script for the 10-slide Vertex AI Gemini pitch deck agent.
  *
  * Usage:
  *   npm run test:agent "A B2B SaaS for automated invoice reconciliation"
@@ -18,25 +18,33 @@ const DEFAULT_IDEA =
 async function main() {
   const idea = process.argv.slice(2).join(" ") || DEFAULT_IDEA;
 
-  console.log("Testing pitch deck agent\n");
-  console.log("Idea:", idea, "\n");
+  console.log("=== Testing 10-Slide Vertex AI Gemini Pitch Deck Generator ===\n");
+  console.log("Startup Idea:", idea, "\n");
 
   try {
     const deck = await generatePitchDeck(idea);
 
-    console.log("Success! Generated deck:\n");
-    console.log(JSON.stringify(deck, null, 2));
+    console.log("✅ Success! Deck Title:", deck.deckTitle);
+    console.log(`Total Slides: ${deck.slides.length}/10\n`);
+
+    deck.slides.forEach((slide, idx) => {
+      console.log(`Slide ${idx + 1}: [${slide.section ?? "Section"}] - ${slide.title}`);
+      console.log(slide.content);
+      console.log(`Image Prompt: ${slide.imagePrompt}`);
+      console.log("-------------------------------------------------------------------");
+    });
   } catch (error) {
     if (error instanceof PitchDeckGenerationError) {
-      console.error("Blocked by guardrail:", error.message);
+      console.error("❌ Blocked by guardrail or generation check:", error.message);
       process.exit(1);
     }
 
-    throw error;
+    console.error("❌ Unexpected error:", error);
+    process.exit(1);
   }
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error("Fatal error:", error);
   process.exit(1);
 });

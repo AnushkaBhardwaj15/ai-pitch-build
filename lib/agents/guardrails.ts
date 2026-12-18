@@ -1,83 +1,197 @@
-import { Agent, run, type InputGuardrail, type OutputGuardrail } from "@openai/agents";
 import { z } from "zod";
+import { HarmCategory, HarmBlockThreshold, SchemaType } from "@google-cloud/vertexai";
+import { getVertexAI, getGcpConfig } from "@/lib/vertex";
+import {
+  PITCH_DECK_SECTIONS,
+  type PitchDeck,
+} from "@/lib/schemas/pitch-deck";
 
 // ---------------------------------------------------------------------------
-// INPUT GUARDRAIL — runs BEFORE the agent, blocks bad user input early
+// INPUT GUARDRAIL — Deterministic validation (fast, zero AI overhead)
 // ---------------------------------------------------------------------------
 
-/** Turn agent input (string or message list) into plain text we can check. */
-function getInputText(input: string | unknown[]): string {
-  if (typeof input === "string") {
-    return input;
-  }
-  return JSON.stringify(input);
+export interface GuardrailResult {
+  isValid: boolean;
+  reason?: string;
 }
 
 /**
- * Rejects ideas that are too short to generate a meaningful pitch deck.
- * This is a simple rule-based guardrail — no extra AI call needed.
+ * Validates the startup project idea input deterministically.
  */
-export const validProjectIdeaGuardrail: InputGuardrail = {
-  name: "valid_project_idea",
-  execute: async ({ input }) => {
-    const text = getInputText(input).trim();
-    const tooShort = text.length < 20;
-
+export function validateProjectIdeaInput(idea: string): GuardrailResult {
+  const text = (idea || "").trim();
+  if (text.length < 20) {
     return {
-      tripwireTriggered: tooShort,
-      outputInfo: tooShort
-        ? { reason: "Project idea must be at least 20 characters." }
-        : undefined,
+      isValid: false,
+      reason: "Project idea must be at least 20 characters.",
     };
-  },
-};
+  }
+
+  // Prevent simple spam/repetition
+  const uniqueChars = new Set(text.toLowerCase()).size;
+  if (uniqueChars < 5) {
+    return {
+      isValid: false,
+      reason: "Project idea does not appear to contain meaningful content.",
+    };
+  }
+
+  return { isValid: true };
+}
 
 // ---------------------------------------------------------------------------
-// OUTPUT GUARDRAIL — runs AFTER the agent, checks the generated deck
+// OUTPUT GUARDRAIL — Deterministic validation
 // ---------------------------------------------------------------------------
 
-/** What the quality-checker agent returns (also uses structured output). */
-const QualityCheckSchema = z.object({
+const FORBIDDEN_PLACEHOLDERS_REGEX =
+  /\b(tbd|to be determined|todo|lorem ipsum|\[insert.*?\]|\bxxx\b|coming soon|placeholder)\b/i;
+
+/**
+ * Deterministically checks the generated pitch deck for placeholders,
+ * empty content, and slide count integrity before any external call.
+ */
+export function validatePitchDeckDeterministic(deck: PitchDeck): GuardrailResult {
+  if (!deck.deckTitle || deck.deckTitle.trim().length < 3) {
+    return {
+      isValid: false,
+      reason: "Deck title is missing or too short.",
+    };
+  }
+
+  if (deck.slides.length !== 10) {
+    return {
+      isValid: false,
+      reason: `Pitch deck must have exactly 10 slides, got ${deck.slides.length}.`,
+    };
+  }
+
+  for (let i = 0; i < deck.slides.length; i++) {
+    const slide = deck.slides[i];
+    const expectedSection = PITCH_DECK_SECTIONS[i];
+
+    if (!slide.title || slide.title.trim().length < 3) {
+      return {
+        isValid: false,
+        reason: `Slide ${i + 1} (${expectedSection}) has an invalid title.`,
+      };
+    }
+
+    if (!slide.content || slide.content.trim().length < 20) {
+      return {
+        isValid: false,
+        reason: `Slide ${i + 1} (${expectedSection}) has insufficient content.`,
+      };
+    }
+
+    if (!slide.imagePrompt || slide.imagePrompt.trim().length < 10) {
+      return {
+        isValid: false,
+        reason: `Slide ${i + 1} (${expectedSection}) has an invalid image prompt.`,
+      };
+    }
+
+    if (FORBIDDEN_PLACEHOLDERS_REGEX.test(slide.title) || FORBIDDEN_PLACEHOLDERS_REGEX.test(slide.content)) {
+      return {
+        isValid: false,
+        reason: `Slide ${i + 1} (${expectedSection}) contains forbidden placeholder text.`,
+      };
+    }
+  }
+
+  return { isValid: true };
+}
+
+// ---------------------------------------------------------------------------
+// OUTPUT GUARDRAIL — Semantic evaluation using Gemini on Vertex AI
+// ---------------------------------------------------------------------------
+
+const QualityEvaluationSchema = z.object({
   isValid: z.boolean(),
   reason: z.string().optional(),
 });
 
 /**
- * A small helper agent that reviews the pitch deck content.
- * We use a separate agent here to show LLM-based output guardrails.
+ * Performs semantic quality checking using Gemini on Vertex AI.
+ * Verifies business coherence and absence of off-topic or abusive content.
  */
-const qualityCheckerAgent = new Agent({
-  name: "PitchDeckQualityChecker",
-  model: "gpt-4.1-mini",
-  instructions: `You review pitch deck JSON for a beginner learning app.
+export async function evaluatePitchDeckQualityWithGemini(
+  deck: PitchDeck
+): Promise<GuardrailResult> {
+  const vertexAI = getVertexAI();
+  const { model } = getGcpConfig();
 
-Return isValid: false if ANY of these are true:
-- Profanity, hate speech, or violent content
-- Placeholder text like "TBD", "lorem ipsum", "[insert here]", "coming soon"
-- Slides with empty or meaningless filler content
-- Content that is clearly not a business pitch deck
+  const generativeModel = vertexAI.getGenerativeModel({
+    model,
+    generationConfig: {
+      responseMimeType: "application/json",
+      temperature: 0.1,
+      responseSchema: {
+        type: SchemaType.OBJECT,
+        properties: {
+          isValid: {
+            type: SchemaType.BOOLEAN,
+            description: "True if the pitch deck meets professional investor standards, false otherwise",
+          },
+          reason: {
+            type: SchemaType.STRING,
+            description: "Explanation if isValid is false",
+          },
+        },
+        required: ["isValid"],
+      },
+    },
+    safetySettings: [
+      {
+        category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+      },
+    ],
+  });
 
-Otherwise return isValid: true.
-If invalid, explain why in the reason field.`,
-  outputType: QualityCheckSchema as any,
-});
+  const evaluationPrompt = `You are a venture capital analyst reviewing a generated 10-slide startup pitch deck.
 
-/**
- * Sends the generated deck to the checker agent before we save it.
- * If quality fails, the whole run is blocked.
- */
-export const pitchDeckQualityGuardrail: OutputGuardrail = {
-  name: "pitch_deck_quality",
-  execute: async ({ agentOutput }) => {
-    const deckJson = JSON.stringify(agentOutput, null, 2);
-    const checkResult = await run(qualityCheckerAgent, deckJson);
-    const check = QualityCheckSchema.parse(checkResult.finalOutput as unknown);
+Review the following pitch deck JSON:
+${JSON.stringify(deck, null, 2)}
 
-    const isValid = check.isValid;
+Return isValid: false if ANY of the following apply:
+- The content is gibberish, spam, or abusive.
+- The deck completely fails to address the 10 canonical startup pitch sections (Problem, Solution, TAM/SAM/SOM, Business Model, Competition, Go-To-Market, Team, Financials, Traction, Funding Ask).
+- The bullet points are empty or meaningless placeholder text.
 
+Otherwise, return isValid: true. If invalid, state the reason.`;
+
+  try {
+    const result = await generativeModel.generateContent({
+      contents: [{ role: "user", parts: [{ text: evaluationPrompt }] }],
+    });
+
+    const response = await result.response;
+    const text = response.candidates?.[0]?.content?.parts?.[0]?.text;
+
+    if (!text) {
+      return { isValid: true }; // Fallback to deterministic check if evaluation response was empty
+    }
+
+    const parsed = QualityEvaluationSchema.parse(JSON.parse(text));
     return {
-      tripwireTriggered: !isValid,
-      outputInfo: isValid ? undefined : { reason: check.reason ?? "Deck failed quality checks." },
+      isValid: parsed.isValid,
+      reason: parsed.isValid ? undefined : parsed.reason ?? "Deck failed semantic quality checks.",
     };
-  },
-};
+  } catch (error) {
+    // If semantic evaluation times out or encounters network issue, do not block generation if deterministic check passed
+    console.warn("Semantic guardrail check skipped due to error:", error);
+    return { isValid: true };
+  }
+}
