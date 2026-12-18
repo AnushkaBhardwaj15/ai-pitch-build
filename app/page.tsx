@@ -12,7 +12,7 @@ export default function Home() {
           </h1>
           <p className="text-muted-foreground">
             Describe your startup or project idea. AI will generate slides with
-            images — powered by OpenAI Agents, Inngest, and ImageKit.
+            images — powered by Gemini on Vertex AI, Inngest, and ImageKit.
           </p>
         </div>
 
